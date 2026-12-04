@@ -1,4 +1,4 @@
-# Name: Tanvir Singh Shergill (301371285), Harshit (Harry) Gupta (301370089), Neil Doknjas
+# Name: Tanvir Singh Shergill (301371285), Harshit (Harry) Gupta (301370089), Neil Doknjas (301586168)
 """The segment format, the checksum, the sequence space, and the shared buffer.
 
 Both of your programs import this module, which is why the seed lives here: it
