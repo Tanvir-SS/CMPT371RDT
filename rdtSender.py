@@ -62,7 +62,14 @@ class Sender:
         Cancelling a timer is then an assignment. The value is config.RTO_INIT
         and it does not change; measuring the path is the bonus.
         """
-        raise NotImplementedError
+        if protocol == "sr":
+            raise NotImplementedError("Selective Repeat is Task 5")
+        self.sock = sock
+        self.channelAddr = channelAddr
+        self.buf = RdtBuffer(config.WINDOW)
+        self.buf.setLimit(1)  # Task 1 admits one unacknowledged segment.
+        self.lock = threading.Lock()
+        self.deadline = None
 
     def start(self):
         """Start the network thread.
@@ -79,7 +86,8 @@ class Sender:
 
         Do the socket call outside the buffer's Condition, never inside it.
         """
-        raise NotImplementedError
+        self.sock.settimeout(0.005)
+        threading.Thread(target=self._networkLoop, daemon=True).start()
 
     def send(self, payload):
         """Hand one segment's worth of data to the protocol.
@@ -92,7 +100,55 @@ class Sender:
         reopen it, because there is nothing left to acknowledge. After
         config.PERSIST seconds, transmit anyway.
         """
-        raise NotImplementedError
+        # Only the application thread advances next. It may wait for room
+        # without holding the lock that the network thread needs to process ACKs.
+        with self.buf.cv:
+            index = self.buf.next
+        seg = RDTSegment(seqNum=segment.mask(index), payload=payload)
+        if not self.buf.putNext(seg):
+            return False
+        with self.lock:
+            self._transmit(seg)
+        return True
+
+    def _transmit(self, seg):
+        """Send once and arm the deadline while the caller holds self.lock."""
+        with self.buf.cv:
+            base, end, win = self.buf.base, self.buf.next, self.buf.limit
+        self.sock.sendto(seg.pack(), self.channelAddr)
+        segment.traceSend(seg, base, end, win)
+        self.deadline = time.monotonic() + config.RTO_INIT
+
+    def _networkLoop(self):
+        while True:
+            try:
+                data, _ = self.sock.recvfrom(65535)
+            except socket.timeout:
+                data = None
+            except OSError:
+                if self.sock.fileno() == -1:
+                    return
+                raise
+
+            received = segment.decodeReceived(data) if data is not None else None
+            with self.lock:
+                with self.buf.cv:
+                    base, end, win = self.buf.base, self.buf.next, self.buf.limit
+                if received is not None:
+                    segment.traceRecv(received, base, end, win)
+                    if received.flags != segment.FLAG_ACK:
+                        number = received.ackNum if received.isAck else received.seqNum
+                        segment.traceDrop(number, "flags")
+                    elif self.deadline is not None and received.ackNum == segment.mask(base):
+                        self.buf.markAcked(base)
+                        self.deadline = None
+                    else:
+                        segment.traceDrop(received.ackNum, "window")
+
+                if self.deadline is not None and time.monotonic() >= self.deadline:
+                    seg = self.buf.get(base)
+                    segment.traceTimeout(seg.seqNum, base, end)
+                    self._transmit(seg)
 
     def close(self):
         """Wait for every segment to be acknowledged, then take the connection

@@ -44,7 +44,12 @@ def checksum(data):
     Running this over a whole datagram exactly as received, checksum field
     included, gives zero if and only if nothing changed in transit.
     """
-    raise NotImplementedError
+    if len(data) % 2:
+        data = data + b"\x00"
+    total = sum(word for (word,) in struct.iter_unpack("!H", data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
 
 
 class RDTSegment:
@@ -97,7 +102,16 @@ class RDTSegment:
         a damaged length field is a corruption, and the two are otherwise
         indistinguishable.
         """
-        raise NotImplementedError
+        if checksum(data) != 0:
+            return "checksum"
+        if len(data) < HEADER_LEN:
+            return "length"
+        _, _, flags, _, _, length = struct.unpack_from(HEADER, data)
+        if flags & FLAG_RESERVED:
+            return "flags"
+        if length != len(data) - HEADER_LEN:
+            return "length"
+        return None
 
     @property
     def isAck(self):
@@ -110,6 +124,23 @@ class RDTSegment:
     def __repr__(self):
         return "RDTSegment(seq=%d ack=%d flags=0x%x win=%d len=%d)" % (
             self.seqNum, self.ackNum, self.flags, self.rcvWin, self.length)
+
+
+def decodeReceived(data):
+    """Return a validated segment, tracing the reason for any rejection."""
+    reason = RDTSegment.validate(data)
+    if reason is None:
+        return RDTSegment.unpack(data)
+
+    number = -1
+    if len(data) >= HEADER_LEN:
+        seq, ack, flags, _, _, _ = struct.unpack_from(HEADER, data)
+        number = ack if flags & FLAG_ACK else seq
+    if reason == "checksum":
+        traceCorrupt(number)
+    else:
+        traceDrop(number, reason)
+    return None
 
 
 # ------------------------------------------------------------- sequence space
@@ -299,7 +330,17 @@ class RdtBuffer:
         Follow putNext: take the Condition, wait_for the state you need, change
         it, notify_all, release.
         """
-        raise NotImplementedError
+        with self.cv:
+            self.cv.wait_for(
+                lambda: self.slots[self.base % self.size] is not None or self.closed,
+                timeout)
+            slot = self.base % self.size
+            seg = self.slots[slot]
+            if seg is not None:
+                self.slots[slot] = None
+                self.base += 1
+                self.cv.notify_all()
+            return seg
 
     def putSeqNum(self, seg, index):
         """Place a segment at a logical index that may be ahead of `base`.
@@ -320,7 +361,16 @@ class RdtBuffer:
         rdtReceiver.py. Placing a segment at the wrong index is therefore not a
         local mistake: it delivers the file in the wrong order.
         """
-        raise NotImplementedError
+        with self.cv:
+            if self.closed or not self.base <= index < self.base + self.size:
+                return False
+            slot = index % self.size
+            if self.slots[slot] is not None:
+                return False
+            self.slots[slot] = seg
+            self.next = max(self.next, index + 1)
+            self.cv.notify_all()
+            return True
 
     def markAcked(self, index):
         """Flag the segment at `index`, then slide base past a run of acked slots.
@@ -341,7 +391,20 @@ class RdtBuffer:
         which is why one call can free several slots and wake an application
         thread that has been blocked in putNext.
         """
-        raise NotImplementedError
+        with self.cv:
+            seg = self.get(index)
+            if seg is None:
+                return False
+            seg.acked = True
+            while self.base < self.next:
+                slot = self.base % self.size
+                oldest = self.slots[slot]
+                if oldest is None or not oldest.acked:
+                    break
+                self.slots[slot] = None
+                self.base += 1
+            self.cv.notify_all()
+            return True
 
 
 # ============================================================================
