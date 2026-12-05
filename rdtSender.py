@@ -67,8 +67,9 @@ class Sender:
         self.sock = sock
         self.channelAddr = channelAddr
         self.buf = RdtBuffer(config.WINDOW)
-        self.buf.setLimit(1)  # Task 1 admits one unacknowledged segment.
         self.lock = threading.Lock()
+        # One past the last initial send. buf.next may include an unsent segment.
+        self.nextSent = 0
         self.deadline = None
 
     def start(self):
@@ -109,14 +110,51 @@ class Sender:
             return False
         with self.lock:
             self._transmit(seg)
+            self.nextSent = index + 1
+            with self.buf.cv:
+                base, win = self.buf.base, self.buf.limit
+            segment.traceSend(seg, base, self.nextSent, win)
+            if self.deadline is None:
+                self.deadline = time.monotonic() + config.RTO_INIT
         return True
 
     def _transmit(self, seg):
-        """Send once and arm the deadline while the caller holds self.lock."""
-        with self.buf.cv:
-            base, end, win = self.buf.base, self.buf.next, self.buf.limit
+        """Send one datagram while the caller holds self.lock."""
         self.sock.sendto(seg.pack(), self.channelAddr)
-        segment.traceSend(seg, base, end, win)
+
+    def _processAck(self, received):
+        """Apply a cumulative ACK to the transmitted window under self.lock."""
+        with self.buf.cv:
+            base, win = self.buf.base, self.buf.limit
+        segment.traceRecv(received, base, self.nextSent, win)
+        if received.flags != segment.FLAG_ACK:
+            number = received.ackNum if received.isAck else received.seqNum
+            segment.traceDrop(number, "flags")
+            return
+        for ack in range(base, self.nextSent):
+            if self.buf.get(ack).seqNum == received.ackNum:
+                break
+        else:
+            segment.traceDrop(received.ackNum, "window")
+            return
+        for index in range(base, ack + 1):
+            self.buf.markAcked(index)
+        if ack + 1 == self.nextSent:
+            self.deadline = None
+        else:
+            self.deadline = time.monotonic() + config.RTO_INIT
+
+    def _checkTimeout(self):
+        """Retry the transmitted range in order under self.lock."""
+        if self.deadline is None or time.monotonic() < self.deadline:
+            return
+        with self.buf.cv:
+            base, win = self.buf.base, self.buf.limit
+        segment.traceTimeout(segment.mask(base), base, self.nextSent)
+        for index in range(base, self.nextSent):
+            seg = self.buf.get(index)
+            self._transmit(seg)
+            segment.traceSend(seg, base, self.nextSent, win)
         self.deadline = time.monotonic() + config.RTO_INIT
 
     def _networkLoop(self):
@@ -132,23 +170,9 @@ class Sender:
 
             received = segment.decodeReceived(data) if data is not None else None
             with self.lock:
-                with self.buf.cv:
-                    base, end, win = self.buf.base, self.buf.next, self.buf.limit
                 if received is not None:
-                    segment.traceRecv(received, base, end, win)
-                    if received.flags != segment.FLAG_ACK:
-                        number = received.ackNum if received.isAck else received.seqNum
-                        segment.traceDrop(number, "flags")
-                    elif self.deadline is not None and received.ackNum == segment.mask(base):
-                        self.buf.markAcked(base)
-                        self.deadline = None
-                    else:
-                        segment.traceDrop(received.ackNum, "window")
-
-                if self.deadline is not None and time.monotonic() >= self.deadline:
-                    seg = self.buf.get(base)
-                    segment.traceTimeout(seg.seqNum, base, end)
-                    self._transmit(seg)
+                    self._processAck(received)
+                self._checkTimeout()
 
     def close(self):
         """Wait for every segment to be acknowledged, then take the connection

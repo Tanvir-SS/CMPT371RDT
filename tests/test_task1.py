@@ -139,11 +139,11 @@ def wait_for_log(path, pattern, proc):
     raise AssertionError(f"Missing {pattern!r} in {path.name}: {path.read_text()}")
 
 
-def run_transfer(folder, profile, size, mss):
+def run_transfer(folder, profile, size, mss, *, window=1, sender_timeout=30):
     for name in ("channel.py", "rdtSender.py", "rdtReceiver.py", "segment.py"):
         shutil.copyfile(ROOT / name, folder / name)
     settings = (ROOT / "config.py").read_text()
-    for key, value in [("WINDOW", 1), ("MSS", mss)]:
+    for key, value in [("WINDOW", window), ("MSS", mss)]:
         settings, count = re.subn(rf"^{key} = \d+", f"{key} = {value}", settings,
                                   flags=re.MULTILINE)
         if count != 1:
@@ -160,7 +160,7 @@ def run_transfer(folder, profile, size, mss):
         with running(folder, "rdtReceiver.py", receiver_args, "receiver.console") as receiver:
             wait_for_log(channel_log, "receiver registered", receiver)
             with running(folder, "rdtSender.py", sender_args, "sender.console") as sender:
-                for proc, log, timeout in [(sender, "sender.console", 30),
+                for proc, log, timeout in [(sender, "sender.console", sender_timeout),
                                            (receiver, "receiver.console", 10)]:
                     status = proc.wait(timeout=timeout)
                     console = (folder / log).read_text()
