@@ -71,6 +71,7 @@ class Sender:
         # One past the last initial send. buf.next may include an unsent segment.
         self.nextSent = 0
         self.deadline = None
+        self.probeAt = None  # Earliest probe while the window is closed and idle.
 
     def start(self):
         """Start the network thread.
@@ -106,11 +107,22 @@ class Sender:
         with self.buf.cv:
             index = self.buf.next
         seg = RDTSegment(seqNum=segment.mask(index), payload=payload)
-        if not self.buf.putNext(seg):
-            return False
+        timeout = config.PERSIST
+        while not self.buf.putNext(seg, timeout=timeout):
+            with self.lock, self.buf.cv:
+                if self.buf.closed:
+                    return False
+                timeout = config.PERSIST
+                if self.buf.limit == 0 and self.buf.next == self.buf.base and self.probeAt is not None:
+                    timeout = self.probeAt - time.monotonic()
+                    if timeout <= 0:
+                        self.buf.putNext(seg, force=True)
+                        break
         with self.lock:
+            # Admission reserves this slot. A subsequent shrink affects the next admission.
             self._transmit(seg)
             self.nextSent = index + 1
+            self.probeAt = None
             with self.buf.cv:
                 base, win = self.buf.base, self.buf.limit
             segment.traceSend(seg, base, self.nextSent, win)
@@ -123,26 +135,40 @@ class Sender:
         self.sock.sendto(seg.pack(), self.channelAddr)
 
     def _processAck(self, received):
-        """Apply a cumulative ACK to the transmitted window under self.lock."""
+        """Apply the advertisement and cumulative ACK together under self.lock."""
         with self.buf.cv:
-            base, win = self.buf.base, self.buf.limit
-        segment.traceRecv(received, base, self.nextSent, win)
-        if received.flags != segment.FLAG_ACK:
-            number = received.ackNum if received.isAck else received.seqNum
-            segment.traceDrop(number, "flags")
-            return
-        for ack in range(base, self.nextSent):
-            if self.buf.get(ack).seqNum == received.ackNum:
-                break
-        else:
-            segment.traceDrop(received.ackNum, "window")
-            return
-        for index in range(base, ack + 1):
-            self.buf.markAcked(index)
-        if ack + 1 == self.nextSent:
-            self.deadline = None
-        else:
-            self.deadline = time.monotonic() + config.RTO_INIT
+            base = self.buf.base
+            ack = None
+            if received.flags == segment.FLAG_ACK:
+                # Include the last cumulative ACK, which can carry a window update.
+                for index in range(max(0, base - 1), self.nextSent):
+                    if segment.mask(index) == received.ackNum:
+                        ack = index
+                        self.buf.setLimit(min(config.WINDOW, received.rcvWin))
+                        break
+            segment.traceRecv(received, base, self.nextSent, self.buf.limit)
+            if received.flags != segment.FLAG_ACK:
+                number = received.ackNum if received.isAck else received.seqNum
+                segment.traceDrop(number, "flags")
+                return
+            if ack is None:
+                segment.traceDrop(received.ackNum, "window")
+                return
+            if ack >= base:
+                for index in range(base, ack + 1):
+                    self.buf.markAcked(index)
+                if ack + 1 == self.nextSent:
+                    self.deadline = None
+                else:
+                    self.deadline = time.monotonic() + config.RTO_INIT
+            else:
+                segment.traceDrop(received.ackNum, "window")
+
+            if self.buf.limit == 0 and self.buf.base == self.nextSent:
+                if self.probeAt is None:
+                    self.probeAt = time.monotonic() + config.PERSIST
+            else:
+                self.probeAt = None
 
     def _checkTimeout(self):
         """Retry the transmitted range in order under self.lock."""

@@ -27,7 +27,7 @@ class ProtocolEvents(unittest.TestCase):
 
         def ack(number):
             with sender.lock:
-                sender._processAck(RDTSegment(flags=segment.FLAG_ACK, ackNum=number))
+                sender._processAck(RDTSegment(flags=segment.FLAG_ACK, ackNum=number, rcvWin=4))
 
         self.assertTrue(sender.send(b"a"))
         first_deadline = sender.deadline
@@ -82,6 +82,8 @@ class GbnTransfers(unittest.TestCase):
     def check_sender(self, rows, window, count):
         # Reconstruct the outstanding range from original sends and advancing ACKs.
         base = end = peak = 0
+        effective = window
+        room_since_send = True  # One producer can reserve a slot before an ACK shrinks the limit.
         jumps = []
         bursts = []
         i = 0
@@ -90,21 +92,28 @@ class GbnTransfers(unittest.TestCase):
             ev = row["ev"]
             if ev == "SEND":
                 self.assertEqual((int(row["seq"]), row["flags"]), (end, "0x0"))
+                self.assertTrue(room_since_send or (effective == 0 and end == base))
                 end += 1
                 self.assertEqual((int(row["base"]), int(row["next"]), int(row["win"])),
-                                 (base, end, window))
+                                 (base, end, effective))
                 self.assertLessEqual(end - base, window)
+                room_since_send = end - base < effective
                 peak = max(peak, end - base)
             elif ev == "RECV":
                 self.assertEqual((int(row["base"]), int(row["next"]), row["flags"]),
                                  (base, end, "0x1"))
                 ack = int(row["ack"])
+                if max(0, base - 1) <= ack < end:
+                    effective = int(row["win"])
+                self.assertEqual(int(row["win"]), effective)
+                self.assertTrue(0 <= effective <= window)
                 if base <= ack < end:
                     if ack > base:
                         jumps.append((i, base, ack))
                     base = ack + 1
                     if base == count:
                         final_ack_ms = int(row["t_ms"])
+                room_since_send |= end - base < effective
             elif ev == "TIMEOUT":
                 self.assertLess(base, end)
                 self.assertEqual((int(row["seq"]), int(row["base"]), int(row["next"])),
@@ -115,7 +124,7 @@ class GbnTransfers(unittest.TestCase):
                     retry = rows[i]
                     self.assertEqual((retry["ev"], int(retry["seq"]), int(retry["base"]),
                                       int(retry["next"]), int(retry["win"]), retry["flags"]),
-                                     ("SEND", seq, base, end, window, "0x0"))
+                                     ("SEND", seq, base, end, effective, "0x0"))
             else:
                 self.assertEqual((ev, row["reason"]), ("DROP", "window"))
             i += 1

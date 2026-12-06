@@ -139,11 +139,15 @@ def wait_for_log(path, pattern, proc):
     raise AssertionError(f"Missing {pattern!r} in {path.name}: {path.read_text()}")
 
 
-def run_transfer(folder, profile, size, mss, *, window=1, sender_timeout=30):
+def run_transfer(folder, profile, size, mss, *, window=1, sender_timeout=30,
+                 rcv_buf=None, slow_ms=0):
     for name in ("channel.py", "rdtSender.py", "rdtReceiver.py", "segment.py"):
         shutil.copyfile(ROOT / name, folder / name)
     settings = (ROOT / "config.py").read_text()
-    for key, value in [("WINDOW", window), ("MSS", mss)]:
+    overrides = {"WINDOW": window, "MSS": mss}
+    if rcv_buf is not None:
+        overrides["RCV_BUF"] = rcv_buf
+    for key, value in overrides.items():
         settings, count = re.subn(rf"^{key} = \d+", f"{key} = {value}", settings,
                                   flags=re.MULTILINE)
         if count != 1:
@@ -156,6 +160,8 @@ def run_transfer(folder, profile, size, mss, *, window=1, sender_timeout=30):
                  "channel.log") as channel:
         ports = wait_for_log(channel_log, r"port (\d+) side sender\nListening on port (\d+) side receiver", channel)
         receiver_args = ["--channel", ports[2], "--out", "output", "--trace", "recv.log"]
+        if slow_ms:
+            receiver_args.extend(["--slow", str(slow_ms)])
         sender_args = ["--channel", ports[1], "--in", "input", "--trace", "send.log"]
         with running(folder, "rdtReceiver.py", receiver_args, "receiver.console") as receiver:
             wait_for_log(channel_log, "receiver registered", receiver)
