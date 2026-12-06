@@ -78,7 +78,6 @@ class Receiver:
         threading.Thread(target=self._networkLoop, daemon=True).start()
 
     def _acceptSr(self, seg, expected):
-        """Under buf.cv, return the logical index to ACK, or None to stay silent."""
         wire = seg.seqNum
         if wire < segment.space() and segment.inWindow(wire, expected, self.window):
             index = expected + segment.mask(wire - expected)
@@ -87,7 +86,6 @@ class Receiver:
                 return index
             if self.buf.putSeqNum(seg, index):
                 return index
-            # Physical capacity can be smaller than the protocol window.
             segment.traceDrop(wire, "window")
             return expected - 1 if expected > 0 else None
 

@@ -68,10 +68,9 @@ class Sender:
         self.channelAddr = channelAddr
         self.buf = RdtBuffer(self.window)
         self.lock = threading.Lock()
-        # One past the last initial send. buf.next may include an unsent segment.
         self.nextSent = 0
         self.deadline = None
-        self.probeAt = None  # Earliest probe while the window is closed and idle.
+        self.probeAt = None
         self.noProgressLimit = 20 * config.RTO_INIT
         self.giveUpAt = None
         self.fin = None
@@ -107,8 +106,6 @@ class Sender:
         reopen it, because there is nothing left to acknowledge. After
         config.PERSIST seconds, transmit anyway.
         """
-        # Only the application thread advances next. It may wait for room
-        # without holding the lock that the network thread needs to process ACKs.
         with self.buf.cv:
             index = self.buf.next
         seg = RDTSegment(seqNum=segment.mask(index), payload=payload)
@@ -124,7 +121,6 @@ class Sender:
                         self.buf.putNext(seg, force=True)
                         break
         with self.lock:
-            # Admission reserves this slot. A subsequent shrink affects the next admission.
             if self.failed is not None or self.fin is not None or not self._transmit(seg):
                 return False
             self.nextSent = index + 1
@@ -142,7 +138,6 @@ class Sender:
         return True
 
     def _transmit(self, seg):
-        """Send one datagram while the caller holds self.lock."""
         try:
             self.sock.sendto(seg.pack(), self.channelAddr)
         except OSError as exc:
@@ -156,14 +151,12 @@ class Sender:
         self.giveUpAt = now + self.noProgressLimit
 
     def _fail(self, reason):
-        """Record a terminal error and release both kinds of waiter under self.lock."""
         self.failed = reason
         self.deadline = self.giveUpAt = self.probeAt = None
         self.buf.close()
         self.finished.set()
 
     def _ackIndex(self, wire, base):
-        """Map an applicable ACK to a transmitted or recently released index."""
         if wire >= segment.space():
             return None
         if segment.inWindow(wire, base, self.nextSent - base):
@@ -175,7 +168,6 @@ class Sender:
         return None
 
     def _processAck(self, received):
-        """Apply an advertisement and acknowledge data or FIN under self.lock."""
         with self.buf.cv:
             base = self.buf.base
             finAck = segment.FLAG_FIN | segment.FLAG_ACK
@@ -230,7 +222,6 @@ class Sender:
                 self.probeAt = None
 
     def _checkTimeout(self):
-        """Service the current protocol's timers under self.lock."""
         if self.giveUpAt is None:
             return
         now = time.monotonic()
@@ -292,8 +283,6 @@ class Sender:
         has been acknowledged. Return False if the connection could not be
         closed. Must return within a bounded time in either case.
         """
-        # The sole application thread has finished admitting data. Each of
-        # the remaining slots may need a full progress interval to drain.
         with self.buf.cv:
             drainLimit = (self.buf.outstanding() + 1) * self.noProgressLimit
             drained = self.buf.cv.wait_for(
@@ -311,7 +300,7 @@ class Sender:
                 self.fin = RDTSegment(seqNum=segment.mask(end), flags=segment.FLAG_FIN)
                 if not self._transmit(self.fin):
                     return False
-                self.nextSent += 1  # FIN consumes an index outside the data buffer.
+                self.nextSent += 1
                 segment.traceSend(self.fin, base, end, win)
                 self.probeAt = None
                 self._armTimer()

@@ -127,7 +127,6 @@ class RDTSegment:
 
 
 def decodeReceived(data):
-    """Return a validated segment, tracing the reason for any rejection."""
     reason = RDTSegment.validate(data)
     if reason is None:
         return RDTSegment.unpack(data)
