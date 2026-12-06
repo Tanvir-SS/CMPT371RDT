@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from test_task1 import config, run_transfer, segment, trace_rows
+from test_task1 import config, data_events, run_transfer, segment, trace_rows
 import test_task2
 from rdtSender import Sender
 from segment import RDTSegment
@@ -108,8 +108,8 @@ class SlowTransfers(unittest.TestCase):
             payload = run_transfer(folder, "loss", size, mss, window=window, rcv_buf=capacity,
                                    slow_ms=200, sender_timeout=150)
             self.assertEqual((folder / "output").read_bytes(), payload)
-            sender = trace_rows(folder / "send.log")
-            receiver = trace_rows(folder / "recv.log")
+            sender = data_events(trace_rows(folder / "send.log"), count)
+            receiver = data_events(trace_rows(folder / "recv.log"), count)
             self.assertTrue(all(r["seed"] == "35" for r in sender + receiver))
             delivered = [(int(r["seq"]), int(r["len"])) for r in receiver if r["ev"] == "DELIVER"]
             self.assertEqual(delivered, [(n, mss) for n in range(count)])

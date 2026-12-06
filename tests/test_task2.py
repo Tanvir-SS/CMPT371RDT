@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from test_task1 import config, run_transfer, segment, trace_rows
+from test_task1 import config, data_events, run_transfer, segment, trace_rows
 from rdtReceiver import Receiver
 from rdtSender import Sender
 from segment import RDTSegment
@@ -167,8 +167,8 @@ class GbnTransfers(unittest.TestCase):
             payload = run_transfer(folder, profile, size, mss, window=window, sender_timeout=80)
             wall = time.monotonic() - start
             self.assertEqual((folder / "output").read_bytes(), payload)
-            sender = trace_rows(folder / "send.log")
-            receiver = trace_rows(folder / "recv.log")
+            sender = data_events(trace_rows(folder / "send.log"), count)
+            receiver = data_events(trace_rows(folder / "recv.log"), count)
             channel = (folder / "channel.log").read_text()
             self.assertTrue(all(int(r["seed"]) == 35 for r in sender + receiver))
             deliveries = [(int(r["seq"]), int(r["len"])) for r in receiver if r["ev"] == "DELIVER"]
@@ -176,7 +176,9 @@ class GbnTransfers(unittest.TestCase):
             jumps, bursts, elapsed = self.check_sender(sender, window, count)
             gaps = self.check_receiver(receiver, count)
             counts = Counter(r["ev"] for r in sender)
-            self.assertEqual(counts["SEND"], len(re.findall(r"^d seq \d+ attempt ", channel, re.M)))
+            data_attempts = [n for n in re.findall(r"^d seq (\d+) attempt ", channel, re.M)
+                             if int(n) != count]
+            self.assertEqual(counts["SEND"], len(data_attempts))
             print(f"PASS {profile} W={window} bytes={size} data={elapsed:.3f}s "
                   f"wall={wall:.3f}s SEND={counts['SEND']} TIMEOUT={len(bursts)} "
                   f"DELIVER={len(deliveries)}", flush=True)

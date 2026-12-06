@@ -72,6 +72,11 @@ class Sender:
         self.nextSent = 0
         self.deadline = None
         self.probeAt = None  # Earliest probe while the window is closed and idle.
+        self.noProgressLimit = 20 * config.RTO_INIT
+        self.giveUpAt = None
+        self.fin = None
+        self.failed = None
+        self.finished = threading.Event()
 
     def start(self):
         """Start the network thread.
@@ -120,24 +125,57 @@ class Sender:
                         break
         with self.lock:
             # Admission reserves this slot. A subsequent shrink affects the next admission.
-            self._transmit(seg)
+            if self.failed is not None or self.fin is not None or not self._transmit(seg):
+                return False
             self.nextSent = index + 1
             self.probeAt = None
             with self.buf.cv:
                 base, win = self.buf.base, self.buf.limit
             segment.traceSend(seg, base, self.nextSent, win)
             if self.deadline is None:
-                self.deadline = time.monotonic() + config.RTO_INIT
+                self._armTimer()
         return True
 
     def _transmit(self, seg):
         """Send one datagram while the caller holds self.lock."""
-        self.sock.sendto(seg.pack(), self.channelAddr)
+        try:
+            self.sock.sendto(seg.pack(), self.channelAddr)
+        except OSError as exc:
+            self._fail(str(exc))
+            return False
+        return True
+
+    def _armTimer(self):
+        now = time.monotonic()
+        self.deadline = now + config.RTO_INIT
+        self.giveUpAt = now + self.noProgressLimit
+
+    def _fail(self, reason):
+        """Record a terminal error and release both kinds of waiter under self.lock."""
+        self.failed = reason
+        self.deadline = self.giveUpAt = self.probeAt = None
+        self.buf.close()
+        self.finished.set()
 
     def _processAck(self, received):
         """Apply the advertisement and cumulative ACK together under self.lock."""
         with self.buf.cv:
             base = self.buf.base
+            finAck = segment.FLAG_FIN | segment.FLAG_ACK
+            if self.fin is not None or received.flags == finAck:
+                matches = (self.fin is not None and received.flags == finAck
+                           and received.ackNum == self.fin.seqNum and received.length == 0)
+                if matches:
+                    self.buf.setLimit(min(config.WINDOW, received.rcvWin))
+                end = self.buf.next if self.fin is not None else self.nextSent
+                segment.traceRecv(received, base, end, self.buf.limit)
+                if matches:
+                    self.deadline = self.giveUpAt = None
+                    self.finished.set()
+                else:
+                    number = received.ackNum if received.isAck else received.seqNum
+                    segment.traceDrop(number, "length" if received.flags == finAck and received.length else "window")
+                return
             ack = None
             if received.flags == segment.FLAG_ACK:
                 # Include the last cumulative ACK, which can carry a window update.
@@ -158,9 +196,9 @@ class Sender:
                 for index in range(base, ack + 1):
                     self.buf.markAcked(index)
                 if ack + 1 == self.nextSent:
-                    self.deadline = None
+                    self.deadline = self.giveUpAt = None
                 else:
-                    self.deadline = time.monotonic() + config.RTO_INIT
+                    self._armTimer()
             else:
                 segment.traceDrop(received.ackNum, "window")
 
@@ -174,28 +212,41 @@ class Sender:
         """Retry the transmitted range in order under self.lock."""
         if self.deadline is None or time.monotonic() < self.deadline:
             return
+        if time.monotonic() >= self.giveUpAt:
+            self._fail("no acknowledgement progress")
+            return
         with self.buf.cv:
             base, win = self.buf.base, self.buf.limit
-        segment.traceTimeout(segment.mask(base), base, self.nextSent)
-        for index in range(base, self.nextSent):
-            seg = self.buf.get(index)
-            self._transmit(seg)
-            segment.traceSend(seg, base, self.nextSent, win)
+        if self.fin is not None:
+            segment.traceTimeout(self.fin.seqNum, base, base)
+            if not self._transmit(self.fin):
+                return
+            segment.traceSend(self.fin, base, base, win)
+        else:
+            segment.traceTimeout(segment.mask(base), base, self.nextSent)
+            for index in range(base, self.nextSent):
+                seg = self.buf.get(index)
+                if not self._transmit(seg):
+                    return
+                segment.traceSend(seg, base, self.nextSent, win)
         self.deadline = time.monotonic() + config.RTO_INIT
 
     def _networkLoop(self):
-        while True:
+        while not self.finished.is_set():
             try:
                 data, _ = self.sock.recvfrom(65535)
             except socket.timeout:
                 data = None
-            except OSError:
-                if self.sock.fileno() == -1:
-                    return
-                raise
+            except OSError as exc:
+                with self.lock:
+                    if not self.finished.is_set():
+                        self._fail(str(exc))
+                return
 
             received = segment.decodeReceived(data) if data is not None else None
             with self.lock:
+                if self.finished.is_set():
+                    return
                 if received is not None:
                     self._processAck(received)
                 self._checkTimeout()
@@ -206,7 +257,34 @@ class Sender:
         has been acknowledged. Return False if the connection could not be
         closed. Must return within a bounded time in either case.
         """
-        raise NotImplementedError
+        # The sole application thread has finished admitting data. Each of
+        # the remaining slots may need a full progress interval to drain.
+        with self.buf.cv:
+            drainLimit = (self.buf.outstanding() + 1) * self.noProgressLimit
+            drained = self.buf.cv.wait_for(
+                lambda: self.buf.base == self.buf.next or self.buf.closed, drainLimit)
+        with self.lock:
+            if self.failed is not None:
+                return False
+            if self.fin is None:
+                with self.buf.cv:
+                    base, end, win = self.buf.base, self.buf.next, self.buf.limit
+                if not drained or base != end or end != self.nextSent:
+                    self._fail("data did not drain before FIN")
+                    return False
+                self.buf.close()
+                self.fin = RDTSegment(seqNum=segment.mask(end), flags=segment.FLAG_FIN)
+                if not self._transmit(self.fin):
+                    return False
+                self.nextSent += 1  # FIN consumes an index outside the data buffer.
+                segment.traceSend(self.fin, base, end, win)
+                self.probeAt = None
+                self._armTimer()
+        self.finished.wait(self.noProgressLimit)
+        with self.lock:
+            if not self.finished.is_set():
+                self._fail("FIN was not acknowledged")
+            return self.failed is None
 
 
 # ============================================================================

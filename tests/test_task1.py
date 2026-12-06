@@ -180,6 +180,12 @@ def trace_rows(path):
             for line in path.read_text().splitlines()]
 
 
+def data_events(rows, fin_index):
+    # Keep every application delivery, including data drained after FIN.
+    return [r for r in rows if r.get("flags") not in ("0x2", "0x3")
+            and not (r["ev"] == "TIMEOUT" and int(r["seq"]) == fin_index)]
+
+
 class Transfers(unittest.TestCase):
     def check_sender(self, sender, count):
         # Advance our independent one-slot model only on an observed, matching ACK.
@@ -231,9 +237,22 @@ class Transfers(unittest.TestCase):
 
         return duplicates
 
-    def check_channel(self, channel, sender, receiver, sends, timeouts, profile):
+    def check_channel(self, channel, sender, receiver, sends, timeouts, profile, fin_index):
         # Each channel decision corresponds to a real endpoint SEND, including repeats.
         decisions = re.findall(r"^([da]) (?:seq|ack) (\d+) attempt \d+ +(.*)$", channel, re.M)
+        for direction, rows, flag in [("d", sender, "0x2"), ("a", receiver, "0x3")]:
+            control_sends = sum(r["ev"] == "SEND" and r["flags"] == flag for r in rows)
+            self.assertGreater(control_sends, 0)
+            self.assertEqual(control_sends, sum(d == direction and int(n) == fin_index
+                                                for d, n, _ in decisions))
+        self.assertTrue(any(r["ev"] == "RECV" and r["flags"] == "0x3"
+                            and int(r["ack"]) == fin_index for r in sender))
+        for direction, rows in [("d", receiver), ("a", sender)]:
+            corrupt = sum(1 + ("DUP" in decision) for d, _, decision in decisions
+                          if d == direction and "CORRUPT" in decision)
+            self.assertEqual(sum(r["ev"] == "CORRUPT" for r in rows), corrupt)
+        decisions = [(d, n, plan) for d, n, plan in decisions if int(n) != fin_index]
+        receiver = data_events(receiver, fin_index)
         acks = Counter(int(r["ack"]) for r in receiver if r["ev"] == "SEND")
         self.assertEqual(sends, Counter(int(n) for d, n, _ in decisions if d == "d"))
         self.assertEqual(acks, Counter(int(n) for d, n, _ in decisions if d == "a"))
@@ -259,9 +278,6 @@ class Transfers(unittest.TestCase):
                 self.assertGreater(faults[direction, profile], 0)
         if profile == "dup":
             self.assertGreater(faults["d", "dup"], 0)
-        for direction, rows in [("d", receiver), ("a", sender)]:
-            self.assertEqual(sum(r["ev"] == "CORRUPT" for r in rows),
-                             faults[direction, "corrupt"])
         return faults
 
     def transfer(self, profile, size=2000, mss=100):
@@ -277,8 +293,8 @@ class Transfers(unittest.TestCase):
             self.assertEqual(delivered, [(i, min(mss, size - i * mss)) for i in range(count)])
             self.assertTrue(all(int(r["seed"]) == segment.SEED for r in sender + receiver))
 
-            sends, timeouts = self.check_sender(sender, count)
-            faults = self.check_channel(channel, sender, receiver, sends, timeouts, profile)
+            sends, timeouts = self.check_sender(data_events(sender, count), count)
+            faults = self.check_channel(channel, sender, receiver, sends, timeouts, profile, count)
             print(f"PASS {profile} {size} bytes MSS={mss}: {sends.total()} data SEND, "
                   f"{timeouts.total()} TIMEOUT, {len(delivered)} DELIVER, "
                   f"{faults['d','corrupt']}/{faults['a','corrupt']} data/ACK corrupt",
