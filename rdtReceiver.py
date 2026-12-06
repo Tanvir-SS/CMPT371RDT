@@ -50,8 +50,8 @@ class Receiver:
         config.WINDOW until task 5 and segment.checkWindow(protocol) afterward.
         Go-Back-N never needs it: its receive window is one segment.
         """
-        if protocol == "sr":
-            raise NotImplementedError("Selective Repeat is Task 5")
+        self.protocol = protocol
+        self.window = segment.checkWindow(protocol)
         self.sock = sock
         self.channelAddr = channelAddr
         self.buf = RdtBuffer(config.RCV_BUF)
@@ -76,6 +76,27 @@ class Receiver:
         """
         self.sock.settimeout(0.005)
         threading.Thread(target=self._networkLoop, daemon=True).start()
+
+    def _acceptSr(self, seg, expected):
+        """Under buf.cv, return the logical index to ACK, or None to stay silent."""
+        wire = seg.seqNum
+        if wire < segment.space() and segment.inWindow(wire, expected, self.window):
+            index = expected + segment.mask(wire - expected)
+            if self.buf.get(index) is not None:
+                segment.traceDrop(wire, "dup")
+                return index
+            if self.buf.putSeqNum(seg, index):
+                return index
+            # Physical capacity can be smaller than the protocol window.
+            segment.traceDrop(wire, "window")
+            return expected - 1 if expected > 0 else None
+
+        previous = max(0, expected - self.window)
+        if wire < segment.space() and segment.inWindow(wire, previous, expected - previous):
+            segment.traceDrop(wire, "dup")
+            return previous + segment.mask(wire - previous)
+        segment.traceDrop(wire, "window")
+        return None
 
     def _networkLoop(self):
         finSeq = None
@@ -114,7 +135,12 @@ class Receiver:
                 elif finSeq is not None:
                     segment.traceDrop(seg.seqNum, "window")
                     continue
-                elif seg.seqNum == segment.mask(expected) and self.buf.putSeqNum(seg, expected):
+                elif self.protocol == "sr":
+                    last = self._acceptSr(seg, expected)
+                    if last is None:
+                        continue
+                elif (seg.seqNum < segment.space() and segment.inWindow(seg.seqNum, expected, 1)
+                      and self.buf.putSeqNum(seg, expected)):
                     last = expected
                 else:
                     segment.traceDrop(seg.seqNum, "window")

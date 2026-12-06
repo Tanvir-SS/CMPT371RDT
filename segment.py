@@ -171,7 +171,7 @@ def inWindow(x, base, n):
     space. Comparing sequence numbers with < instead gives the right answer
     only while the space is large enough never to wrap.
     """
-    raise NotImplementedError
+    return (x - base) % space() < n
 
 
 def windowLimit(protocol):
@@ -181,7 +181,11 @@ def windowLimit(protocol):
     and the other needs half of it. Work out which, and why, before you write
     this: the reason is a question you will be asked.
     """
-    raise NotImplementedError
+    if protocol == "gbn":
+        return space() - 1
+    if protocol == "sr":
+        return space() // 2
+    raise ValueError("unknown protocol: %s" % protocol)
 
 
 # --- GIVEN WINDOW CHECK - do not modify ---

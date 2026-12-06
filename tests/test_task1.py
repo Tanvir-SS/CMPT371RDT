@@ -140,13 +140,15 @@ def wait_for_log(path, pattern, proc):
 
 
 def run_transfer(folder, profile, size, mss, *, window=1, sender_timeout=30,
-                 rcv_buf=None, slow_ms=0):
+                 rcv_buf=None, slow_ms=0, protocol="gbn", seq_bits=None):
     for name in ("channel.py", "rdtSender.py", "rdtReceiver.py", "segment.py"):
         shutil.copyfile(ROOT / name, folder / name)
     settings = (ROOT / "config.py").read_text()
     overrides = {"WINDOW": window, "MSS": mss}
     if rcv_buf is not None:
         overrides["RCV_BUF"] = rcv_buf
+    if seq_bits is not None:
+        overrides["SEQ_BITS"] = seq_bits
     for key, value in overrides.items():
         settings, count = re.subn(rf"^{key} = \d+", f"{key} = {value}", settings,
                                   flags=re.MULTILINE)
@@ -159,10 +161,10 @@ def run_transfer(folder, profile, size, mss, *, window=1, sender_timeout=30,
     with running(folder, "channel.py", ["--ports", "0,0", "--profile", profile],
                  "channel.log") as channel:
         ports = wait_for_log(channel_log, r"port (\d+) side sender\nListening on port (\d+) side receiver", channel)
-        receiver_args = ["--channel", ports[2], "--out", "output", "--trace", "recv.log"]
+        receiver_args = ["--channel", ports[2], "--out", "output", "--trace", "recv.log", "--protocol", protocol]
         if slow_ms:
             receiver_args.extend(["--slow", str(slow_ms)])
-        sender_args = ["--channel", ports[1], "--in", "input", "--trace", "send.log"]
+        sender_args = ["--channel", ports[1], "--in", "input", "--trace", "send.log", "--protocol", protocol]
         with running(folder, "rdtReceiver.py", receiver_args, "receiver.console") as receiver:
             wait_for_log(channel_log, "receiver registered", receiver)
             with running(folder, "rdtSender.py", sender_args, "sender.console") as sender:
@@ -183,7 +185,7 @@ def trace_rows(path):
 def data_events(rows, fin_index):
     # Keep every application delivery, including data drained after FIN.
     return [r for r in rows if r.get("flags") not in ("0x2", "0x3")
-            and not (r["ev"] == "TIMEOUT" and int(r["seq"]) == fin_index)]
+            and not (r["ev"] == "TIMEOUT" and int(r["base"]) == int(r["next"]) == fin_index)]
 
 
 class Transfers(unittest.TestCase):

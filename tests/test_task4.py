@@ -195,7 +195,7 @@ class ControlState(unittest.TestCase):
 
 
 class PeerFailure(unittest.TestCase):
-    def run_failure(self, kill_receiver):
+    def run_failure(self, kill_receiver, protocol="gbn"):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             (folder / "input").write_bytes(b"x" * (100000 if kill_receiver else 0))
@@ -205,10 +205,11 @@ class PeerFailure(unittest.TestCase):
                 ports = wait_for_log(log, r"port (\d+) side sender\nListening on port (\d+) side receiver", channel)
                 if kill_receiver:
                     receiver = self.enterContext(running(folder, str(ROOT / "rdtReceiver.py"),
-                        ["--channel", ports[2], "--out", "output", "--trace", "recv.log"], "receiver.console"))
+                        ["--channel", ports[2], "--out", "output", "--trace", "recv.log",
+                         "--protocol", protocol], "receiver.console"))
                     wait_for_log(log, "receiver registered", receiver)
                 with running(folder, str(ROOT / "rdtSender.py"), ["--channel", ports[1],
-                             "--in", "input", "--trace", "send.log"], "sender.console") as sender:
+                             "--in", "input", "--trace", "send.log", "--protocol", protocol], "sender.console") as sender:
                     if kill_receiver:
                         wait_for_log(log, "a ack 0 attempt", sender)
                         self.assertLess((folder / "output").stat().st_size, 100000)

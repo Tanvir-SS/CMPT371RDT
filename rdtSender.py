@@ -62,11 +62,11 @@ class Sender:
         Cancelling a timer is then an assignment. The value is config.RTO_INIT
         and it does not change; measuring the path is the bonus.
         """
-        if protocol == "sr":
-            raise NotImplementedError("Selective Repeat is Task 5")
+        self.protocol = protocol
+        self.window = segment.checkWindow(protocol)
         self.sock = sock
         self.channelAddr = channelAddr
-        self.buf = RdtBuffer(config.WINDOW)
+        self.buf = RdtBuffer(self.window)
         self.lock = threading.Lock()
         # One past the last initial send. buf.next may include an unsent segment.
         self.nextSent = 0
@@ -132,7 +132,12 @@ class Sender:
             with self.buf.cv:
                 base, win = self.buf.base, self.buf.limit
             segment.traceSend(seg, base, self.nextSent, win)
-            if self.deadline is None:
+            if self.protocol == "sr":
+                now = time.monotonic()
+                seg.deadline = now + config.RTO_INIT
+                if self.giveUpAt is None:
+                    self.giveUpAt = now + self.noProgressLimit
+            elif self.deadline is None:
                 self._armTimer()
         return True
 
@@ -157,8 +162,20 @@ class Sender:
         self.buf.close()
         self.finished.set()
 
+    def _ackIndex(self, wire, base):
+        """Map an applicable ACK to a transmitted or recently released index."""
+        if wire >= segment.space():
+            return None
+        if segment.inWindow(wire, base, self.nextSent - base):
+            return base + segment.mask(wire - base)
+        history = self.window if self.protocol == "sr" else 1
+        previous = max(0, base - history)
+        if segment.inWindow(wire, previous, base - previous):
+            return previous + segment.mask(wire - previous)
+        return None
+
     def _processAck(self, received):
-        """Apply the advertisement and cumulative ACK together under self.lock."""
+        """Apply an advertisement and acknowledge data or FIN under self.lock."""
         with self.buf.cv:
             base = self.buf.base
             finAck = segment.FLAG_FIN | segment.FLAG_ACK
@@ -166,7 +183,7 @@ class Sender:
                 matches = (self.fin is not None and received.flags == finAck
                            and received.ackNum == self.fin.seqNum and received.length == 0)
                 if matches:
-                    self.buf.setLimit(min(config.WINDOW, received.rcvWin))
+                    self.buf.setLimit(min(self.window, received.rcvWin))
                 end = self.buf.next if self.fin is not None else self.nextSent
                 segment.traceRecv(received, base, end, self.buf.limit)
                 if matches:
@@ -178,12 +195,9 @@ class Sender:
                 return
             ack = None
             if received.flags == segment.FLAG_ACK:
-                # Include the last cumulative ACK, which can carry a window update.
-                for index in range(max(0, base - 1), self.nextSent):
-                    if segment.mask(index) == received.ackNum:
-                        ack = index
-                        self.buf.setLimit(min(config.WINDOW, received.rcvWin))
-                        break
+                ack = self._ackIndex(received.ackNum, base)
+                if ack is not None:
+                    self.buf.setLimit(min(self.window, received.rcvWin))
             segment.traceRecv(received, base, self.nextSent, self.buf.limit)
             if received.flags != segment.FLAG_ACK:
                 number = received.ackNum if received.isAck else received.seqNum
@@ -192,15 +206,22 @@ class Sender:
             if ack is None:
                 segment.traceDrop(received.ackNum, "window")
                 return
-            if ack >= base:
+            if ack < base or self.buf.get(ack).acked:
+                segment.traceDrop(received.ackNum, "window")
+            elif self.protocol == "sr":
+                self.buf.get(ack).deadline = None
+                self.buf.markAcked(ack)
+                if self.buf.base == self.nextSent:
+                    self.giveUpAt = None
+                else:
+                    self.giveUpAt = time.monotonic() + self.noProgressLimit
+            else:
                 for index in range(base, ack + 1):
                     self.buf.markAcked(index)
                 if ack + 1 == self.nextSent:
                     self.deadline = self.giveUpAt = None
                 else:
                     self._armTimer()
-            else:
-                segment.traceDrop(received.ackNum, "window")
 
             if self.buf.limit == 0 and self.buf.base == self.nextSent:
                 if self.probeAt is None:
@@ -209,14 +230,28 @@ class Sender:
                 self.probeAt = None
 
     def _checkTimeout(self):
-        """Retry the transmitted range in order under self.lock."""
-        if self.deadline is None or time.monotonic() < self.deadline:
+        """Service the current protocol's timers under self.lock."""
+        if self.giveUpAt is None:
             return
-        if time.monotonic() >= self.giveUpAt:
+        now = time.monotonic()
+        if now >= self.giveUpAt:
             self._fail("no acknowledgement progress")
             return
         with self.buf.cv:
             base, win = self.buf.base, self.buf.limit
+        if self.protocol == "sr" and self.fin is None:
+            for index in range(base, self.nextSent):
+                seg = self.buf.get(index)
+                if seg.deadline is None or now < seg.deadline:
+                    continue
+                segment.traceTimeout(seg.seqNum, base, self.nextSent)
+                if not self._transmit(seg):
+                    return
+                segment.traceSend(seg, base, self.nextSent, win)
+                seg.deadline = time.monotonic() + config.RTO_INIT
+            return
+        if now < self.deadline:
+            return
         if self.fin is not None:
             segment.traceTimeout(self.fin.seqNum, base, base)
             if not self._transmit(self.fin):
